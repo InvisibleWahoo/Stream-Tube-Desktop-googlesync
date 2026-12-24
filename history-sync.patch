@@ -1,0 +1,124 @@
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/MainActivity.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/MainActivity.kt
+index 64d1325..f43fe67 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/MainActivity.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/MainActivity.kt
+@@ -267,6 +267,8 @@ class MainActivity : ComponentActivity(), ActivityHooks {
+ 
+     override fun onResume() {
+         super.onResume()
++        // Pick up what was watched elsewhere while the app was away (at most every 5 minutes).
++        lifecycleScope.launch { container.accountSync.syncIfStale() }
+         if (fullscreen) exitListener?.enable()
+     }
+ 
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/LibraryRepository.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/LibraryRepository.kt
+index 286c16d..27b5573 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/LibraryRepository.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/LibraryRepository.kt
+@@ -57,13 +57,19 @@ class LibraryRepository(private val db: AppDatabase, private val settings: Setti
+         var added = 0
+         for (v in videos) {
+             val old = db.history().get(v.id)
+-            if (old != null) { anchor = minOf(anchor, old.watchedAt); continue }
++            val remoteMs = v.durationSec * v.watchedPercent * 10 // seconds * percent * 10 = ms
++            if (old != null) {
++                anchor = minOf(anchor, old.watchedAt)
++                // Watched further on another device: take YouTube's progress.
++                if (remoteMs > old.positionMs + v.durationSec * 50) db.history().setPosition(v.id, remoteMs)
++                continue
++            }
+             anchor -= 1000
+             db.history().upsert(
+                 HistoryEntry(
+                     videoId = v.id, title = v.title, channelName = v.channelName, channelUrl = v.channelUrl,
+                     thumbnail = v.thumbnail, durationSec = v.durationSec, watchedAt = anchor,
+-                    positionMs = 0, watchCount = 1, isShort = v.isShort,
++                    positionMs = remoteMs, watchCount = 1, isShort = v.isShort,
+                 )
+             )
+             added++
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt
+index 1cb838e..d3a6abb 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt
+@@ -297,11 +297,11 @@ class AccountRepository(private val store: SecureStore) {
+     }
+ 
+     /** The account's YouTube watch history, most recent first. */
+-    suspend fun watchHistory(limit: Int = 200): List<VideoItem> {
++    suspend fun watchHistory(limit: Int = 1000): List<VideoItem> {
+         val (client, auth) = historyReader() ?: return emptyList()
+         val out = LinkedHashMap<String, VideoItem>()
+         var cont: String? = null
+-        for (pageIdx in 0 until 6) {
++        for (pageIdx in 0 until 30) {
+             val token = cont
+             val r = InnerTube.call("browse", client, auth) {
+                 if (token != null) put("continuation", token) else put("browseId", "FEhistory")
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountSync.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountSync.kt
+index 7fe05b8..5779669 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountSync.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountSync.kt
+@@ -42,7 +42,7 @@ class AccountSync(private val account: AccountRepository, private val library: L
+         private set
+ 
+     /** Syncs unless the last sync was within [maxAgeMs]. */
+-    suspend fun syncIfStale(maxAgeMs: Long = 6 * 3600_000L): SyncResult? =
++    suspend fun syncIfStale(maxAgeMs: Long = 5 * 60_000L): SyncResult? =
+         if (System.currentTimeMillis() - lastSync < maxAgeMs) null else sync(report = false)
+ 
+     /** [report]: announce the result (a sync the user started, or the first after signing in). */
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/Items.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/Items.kt
+index d540d2d..7a27659 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/Items.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/Items.kt
+@@ -59,6 +59,12 @@ internal object Items {
+ 
+     private fun oneLine(s: String) = s.split('\n', '\r', ' ', ' ').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+ 
++    /** The red resume bar YouTube draws on a thumbnail: TV/classic renderers, then lockups. */
++    private fun watchedPercent(e: JsonElement): Int =
++        (J.findAll(e, "thumbnailOverlayResumePlaybackRenderer").firstNotNullOfOrNull { J.long(J.at(it, "/percentDurationWatched")) }
++            ?: J.findAll(e, "thumbnailOverlayProgressBarViewModel").firstNotNullOfOrNull { J.long(J.at(it, "/startPercent")) })
++            ?.toInt()?.coerceIn(0, 100) ?: 0
++
+     fun videoRenderer(r: JsonElement): VideoItem? {
+         if (J.isAd(r)) return null
+         val id = J.str(r["videoId"]) ?: return null
+@@ -89,6 +95,7 @@ internal object Items {
+             isLive = live, isUpcoming = r["upcomingEventData"] != null,
+             isShort = J.at(r, "/navigationEndpoint/reelWatchEndpoint") != null,
+             verified = badges.contains("VERIFIED"),
++            watchedPercent = watchedPercent(r),
+         )
+     }
+ 
+@@ -140,6 +147,7 @@ internal object Items {
+             channelUrl = channelId?.let(::channelUrl).orEmpty(),
+             thumbnail = J.bestThumb(images) ?: VideoItem.thumbnailFor(id), durationSec = dur ?: 0,
+             viewCount = J.parseCount(views), uploadedText = published, uploadedAt = J.parseRelativeTime(published), isLive = live,
++            watchedPercent = watchedPercent(t),
+         )
+     }
+ 
+@@ -189,6 +197,7 @@ internal object Items {
+                     viewCount = J.parseCount(v), uploadedText = pub, uploadedAt = J.parseRelativeTime(pub),
+                     isLive = live, isUpcoming = badges.any { it.equals("upcoming", true) },
+                     isShort = type == "LOCKUP_CONTENT_TYPE_SHORT",
++                    watchedPercent = watchedPercent(l),
+                 )
+             }
+             "LOCKUP_CONTENT_TYPE_PLAYLIST", "LOCKUP_CONTENT_TYPE_PODCAST", "LOCKUP_CONTENT_TYPE_ALBUM",
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/model/Models.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/model/Models.kt
+index fbaa1a0..eb44dfa 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/model/Models.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/model/Models.kt
+@@ -24,6 +24,8 @@ data class VideoItem(
+     val isUpcoming: Boolean = false,
+     val isShort: Boolean = false,
+     val verified: Boolean = false,
++    /** How much of it the account has watched on YouTube, 0-100. */
++    val watchedPercent: Int = 0,
+ ) : ContentItem {
+     override val key: String get() = "v:$id"
+     val url: String get() = "https://www.youtube.com/watch?v=$id"
