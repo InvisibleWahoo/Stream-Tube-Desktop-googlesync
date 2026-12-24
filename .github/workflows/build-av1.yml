@@ -1,0 +1,36 @@
+name: Build AV1 patches
+on: workflow_dispatch
+permissions:
+  contents: read
+  packages: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: mine
+      - uses: actions/checkout@v7
+        with:
+          repository: MorpheApp/morphe-patches
+          ref: v2.8.0-dev.3
+          path: src
+      - name: Apply AV1 patch
+        working-directory: src
+        run: git apply --verbose ../mine/force-av1.patch
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew :patches:buildAndroid -PpatchesName="AV1 Test Build" --no-daemon
+      - uses: actions/upload-artifact@v7
+        with:
+          name: av1-patches
+          path: src/patches/build/libs/*.mpp
+          if-no-files-found: error
