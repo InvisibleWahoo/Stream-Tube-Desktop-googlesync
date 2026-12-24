@@ -1,0 +1,29 @@
+name: Build fork APK
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Apply history sync patch
+        run: git apply --verbose history-sync.patch
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools platforms;android-36 build-tools;36.0.0
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Build debug APK
+        working-directory: Android/StreamTube-Android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v7
+        with:
+          name: streamtube-fork
+          path: Android/StreamTube-Android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
