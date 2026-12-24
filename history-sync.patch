@@ -1,3 +1,18 @@
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/AppContainer.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/AppContainer.kt
+index 8ac140e..cbc7431 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/AppContainer.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/AppContainer.kt
+@@ -52,7 +52,9 @@ class AppContainer(val context: Context) {
+             settings.settings.map { it.contentLanguage to it.region }.distinctUntilChanged().collect { (lang, region) ->
+                 youtube.setLocale(lang, region)
+                 com.streamtube.app.data.innertube.InnerTube.language = lang.ifBlank { java.util.Locale.getDefault().language }
+-                com.streamtube.app.data.innertube.InnerTube.region = region.ifBlank { java.util.Locale.getDefault().country.ifBlank { "US" } }
++                com.streamtube.app.data.innertube.InnerTube.region = region.ifBlank { java.util.Locale.getDefault().country }
++                    // YouTube only takes two-letter countries; Latin American Spanish reports "419".
++                    .let { r -> if (r.length == 2) r else "US" }
+             }
+         }
+         scope.launch {
 diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/MainActivity.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/MainActivity.kt
 index 64d1325..f43fe67 100644
 --- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/MainActivity.kt
@@ -12,38 +27,114 @@ index 64d1325..f43fe67 100644
      }
  
 diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/LibraryRepository.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/LibraryRepository.kt
-index 286c16d..27b5573 100644
+index 286c16d..67cdb2b 100644
 --- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/LibraryRepository.kt
 +++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/LibraryRepository.kt
-@@ -57,13 +57,19 @@ class LibraryRepository(private val db: AppDatabase, private val settings: Setti
+@@ -53,21 +53,44 @@ class LibraryRepository(private val db: AppDatabase, private val settings: Setti
+      */
+     suspend fun importHistory(videos: List<VideoItem>): Int {
+         if (!settings.current.saveWatchHistory || videos.isEmpty()) return 0
+-        var anchor = System.currentTimeMillis()
++        val now = System.currentTimeMillis()
          var added = 0
-         for (v in videos) {
-             val old = db.history().get(v.id)
+-        for (v in videos) {
+-            val old = db.history().get(v.id)
 -            if (old != null) { anchor = minOf(anchor, old.watchedAt); continue }
+-            anchor -= 1000
++        suspend fun store(v: VideoItem, old: HistoryEntry?, at: Long) {
 +            val remoteMs = v.durationSec * v.watchedPercent * 10 // seconds * percent * 10 = ms
 +            if (old != null) {
-+                anchor = minOf(anchor, old.watchedAt)
 +                // Watched further on another device: take YouTube's progress.
-+                if (remoteMs > old.positionMs + v.durationSec * 50) db.history().setPosition(v.id, remoteMs)
-+                continue
++                val pos = if (remoteMs > old.positionMs + v.durationSec * 50) remoteMs else old.positionMs
++                if (at != old.watchedAt || pos != old.positionMs) db.history().upsert(old.copy(watchedAt = at, positionMs = pos))
++                return
 +            }
-             anchor -= 1000
              db.history().upsert(
                  HistoryEntry(
                      videoId = v.id, title = v.title, channelName = v.channelName, channelUrl = v.channelUrl,
-                     thumbnail = v.thumbnail, durationSec = v.durationSec, watchedAt = anchor,
+-                    thumbnail = v.thumbnail, durationSec = v.durationSec, watchedAt = anchor,
 -                    positionMs = 0, watchCount = 1, isShort = v.isShort,
++                    thumbnail = v.thumbnail, durationSec = v.durationSec, watchedAt = at,
 +                    positionMs = remoteMs, watchCount = 1, isShort = v.isShort,
                  )
              )
              added++
-diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt
-index 1cb838e..d3a6abb 100644
---- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt
-+++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt
-@@ -297,11 +297,11 @@ class AccountRepository(private val store: SecureStore) {
+         }
++        // The newest videos must show in YouTube's order: whatever is new, or was watched again
++        // (so it's now above something newer than our copy), moves to the top.
++        val recent = 50
++        var older = videos.getOrNull(recent)?.let { db.history().get(it.id)?.watchedAt } ?: 0L
++        var oldestRecent = now
++        for (i in videos.take(recent).indices.reversed()) {
++            val v = videos[i]
++            val old = db.history().get(v.id)
++            val at = old?.watchedAt?.takeIf { it > older } ?: maxOf(now - i * 1000L, older + 1)
++            store(v, old, at)
++            older = at
++            oldestRecent = minOf(oldestRecent, at)
++        }
++        var anchor = oldestRecent
++        for (v in videos.drop(recent)) {
++            val old = db.history().get(v.id)
++            anchor = if (old != null) minOf(anchor, old.watchedAt) else anchor - 1000
++            store(v, old, old?.watchedAt ?: anchor)
++        }
+         return added
      }
  
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt
+index 1cb838e..982e749 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/account/AccountRepository.kt
+@@ -7,6 +7,7 @@ import com.streamtube.app.data.innertube.Items
+ import com.streamtube.app.data.innertube.J
+ import com.streamtube.app.data.innertube.J.get
+ import com.streamtube.app.data.model.ChannelItem
++import com.streamtube.app.data.model.PlaylistItem
+ import com.streamtube.app.data.model.VideoItem
+ import com.streamtube.app.data.net.Http
+ import kotlinx.coroutines.Dispatchers
+@@ -296,12 +297,49 @@ class AccountRepository(private val store: SecureStore) {
+         return Items.collect(r).items.filterIsInstance<ChannelItem>()
+     }
+ 
++    /** The account's playlists (Watch later and Liked first), read-only. */
++    suspend fun playlists(): List<PlaylistItem> {
++        val (client, auth) = historyReader() ?: return emptyList()
++        fun item(id: String, name: String) =
++            PlaylistItem(url = "https://www.youtube.com/playlist?list=$id", id = id, name = name, thumbnail = null, uploader = "", count = -1, isMix = false)
++        val out = LinkedHashMap<String, PlaylistItem>()
++        out["WL"] = item("WL", "Watch later")
++        out["LL"] = item("LL", "Liked videos")
++        val r = InnerTube.call("browse", client, auth) { put("browseId", "FEplaylist_aggregation") }
++        for (p in Items.collect(r).items) if (p is PlaylistItem && !p.isMix) out.putIfAbsent(p.id, p)
++        // The TV sign-in answers with tiles instead.
++        for (t in J.findAll(r, "tileRenderer")) {
++            if (J.str(J.at(t, "/contentType")) != "TILE_CONTENT_TYPE_PLAYLIST") continue
++            val id = (J.str(J.at(t, "/contentId")) ?: continue).removePrefix("VL")
++            out.putIfAbsent(id, item(id, J.text(J.at(t, "/metadata/tileMetadataRenderer/title"))))
++        }
++        return out.values.toList()
++    }
++
++    /** The videos of one of the account's playlists, private ones included. */
++    suspend fun playlistVideos(id: String): List<VideoItem> {
++        val (client, auth) = historyReader() ?: return emptyList()
++        val out = LinkedHashMap<String, VideoItem>()
++        var cont: String? = null
++        for (page in 0 until 10) {
++            val token = cont
++            val r = InnerTube.call("browse", client, auth) {
++                if (token != null) put("continuation", token) else put("browseId", "VL$id")
++            }
++            val result = Items.collect(r)
++            for (v in result.items) if (v is VideoItem && v.id.isNotBlank()) out.putIfAbsent(v.id, v)
++            cont = result.continuation?.takeIf { it != token }
++            if (cont == null) break
++        }
++        return out.values.toList()
++    }
++
      /** The account's YouTube watch history, most recent first. */
 -    suspend fun watchHistory(limit: Int = 200): List<VideoItem> {
 +    suspend fun watchHistory(limit: Int = 1000): List<VideoItem> {
@@ -68,6 +159,19 @@ index 7fe05b8..5779669 100644
          if (System.currentTimeMillis() - lastSync < maxAgeMs) null else sync(report = false)
  
      /** [report]: announce the result (a sync the user started, or the first after signing in). */
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/InnerTube.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/InnerTube.kt
+index 71ebf89..40affef 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/InnerTube.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/InnerTube.kt
+@@ -91,7 +91,7 @@ object InnerTube {
+             val text = r.body.string()
+             if (!r.isSuccessful) {
+                 val msg = runCatching { J.s(json.parseToJsonElement(text), "/error/message") }.getOrNull()
+-                throw ApiException(r.code, msg ?: "YouTube answered HTTP ${r.code}")
++                throw ApiException(r.code, "$endpoint (${r.code}): ${msg ?: "no detail"}")
+             }
+             json.parseToJsonElement(text) as? JsonObject ?: throw IOException("Unexpected YouTube response")
+         }
 diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/Items.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/Items.kt
 index d540d2d..7a27659 100644
 --- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/data/innertube/Items.kt
@@ -122,3 +226,143 @@ index fbaa1a0..eb44dfa 100644
  ) : ContentItem {
      override val key: String get() = "v:$id"
      val url: String get() = "https://www.youtube.com/watch?v=$id"
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/player/PlayerManager.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/player/PlayerManager.kt
+index 254abd7..7206007 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/player/PlayerManager.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/player/PlayerManager.kt
+@@ -40,6 +40,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.SharedFlow
+ import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.map
+ import kotlinx.coroutines.flow.update
+ import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.launch
+@@ -147,6 +149,8 @@ class PlayerManager(
+     private val _events = MutableSharedFlow<PlayerEvent>(extraBufferCapacity = 8)
+     val events: SharedFlow<PlayerEvent> = _events
+ 
++    val savedQueue = SavedQueue(context)
++
+     /** Set by the activity: while in picture-in-picture the app counts as visible. */
+     @Volatile var inPictureInPicture = false
+ 
+@@ -161,6 +165,9 @@ class PlayerManager(
+     private var lastSavedAt = 0L
+ 
+     init {
++        scope.launch {
++            state.map { it.queue to it.queueIndex }.distinctUntilChanged().collect { (q, i) -> savedQueue.update(q, i) }
++        }
+         player.addListener(object : Player.Listener {
+             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                 _state.update { it.copy(isPlaying = isPlaying) }
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/player/SavedQueue.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/player/SavedQueue.kt
+new file mode 100644
+index 0000000..6974a8a
+--- /dev/null
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/player/SavedQueue.kt
+@@ -0,0 +1,52 @@
++package com.streamtube.app.player
++
++import android.content.Context
++import com.streamtube.app.data.model.VideoItem
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import org.json.JSONArray
++import org.json.JSONObject
++
++/** The last queue that still had videos ahead, kept only on this phone. */
++class SavedQueue(context: Context) {
++    private val prefs = context.getSharedPreferences("saved_queue", Context.MODE_PRIVATE)
++    private val _items = MutableStateFlow(read())
++    /** The video that was playing, followed by the ones still ahead. */
++    val items: StateFlow<List<VideoItem>> = _items.asStateFlow()
++
++    fun update(queue: List<VideoItem>, index: Int) {
++        // A single video (or a closed player) leaves the saved queue alone.
++        if (queue.size < 2 || index !in queue.indices) return
++        if (index < queue.lastIndex) save(queue.drop(index))
++        // Reaching the end clears it, but only when it's this same queue.
++        else if (_items.value.any { it.id == queue[index].id }) clear()
++    }
++
++    fun clear() = save(emptyList())
++
++    private fun save(list: List<VideoItem>) {
++        val json = JSONArray()
++        list.forEach {
++            json.put(
++                JSONObject().put("id", it.id).put("title", it.title).put("channel", it.channelName)
++                    .put("channelUrl", it.channelUrl).put("thumb", it.thumbnail)
++                    .put("duration", it.durationSec).put("short", it.isShort)
++            )
++        }
++        prefs.edit().putString("items", json.toString()).commit() // on disk now, so a crash right after keeps it
++        _items.value = list
++    }
++
++    private fun read(): List<VideoItem> = runCatching {
++        val json = JSONArray(prefs.getString("items", "[]"))
++        List(json.length()) { i ->
++            val o = json.getJSONObject(i)
++            VideoItem(
++                id = o.getString("id"), title = o.optString("title"), channelName = o.optString("channel"),
++                channelUrl = o.optString("channelUrl"), thumbnail = o.optString("thumb"),
++                durationSec = o.optLong("duration"), isShort = o.optBoolean("short"),
++            )
++        }
++    }.getOrDefault(emptyList())
++}
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/library/LibraryScreen.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/library/LibraryScreen.kt
+index 7136d95..057ed57 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/library/LibraryScreen.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/library/LibraryScreen.kt
+@@ -106,10 +106,45 @@ fun LibraryScreen() {
+         }
+     }
+ 
++    val savedQueue by c.player.savedQueue.items.collectAsState()
++
++    var ytPlaylists by remember { mutableStateOf(emptyList<com.streamtube.app.data.model.PlaylistItem>()) }
++    var ytError by remember { mutableStateOf<String?>(null) }
++    androidx.compose.runtime.LaunchedEffect(account, syncing) {
++        if (account == null) ytPlaylists = emptyList()
++        else runCatching { c.account.playlists() }
++            .onSuccess { ytPlaylists = it; ytError = null }
++            .onFailure { ytError = it.message }
++    }
++
+     HideOnScrollScaffold(header = { MainTopBar() }) { padding ->
+       com.streamtube.app.ui.components.RefreshBox(refreshing || syncing, refresh, padding.calculateTopPadding(), Modifier.fillMaxSize()) {
+         LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = 24.dp)) {
+             item(key = "account") { AccountHeader(account) { actions.openAccount() } }
++            if (savedQueue.isNotEmpty()) item(key = "savedQueue") {
++                SectionHeader("Saved queue (${savedQueue.size})", action = "Resume", onAction = { actions.playVideo(savedQueue.first(), savedQueue, "Saved queue") })
++                Text(
++                    savedQueue.first().title, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
++                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 16.dp),
++                )
++                androidx.compose.material3.TextButton(onClick = { c.player.savedQueue.clear() }, modifier = Modifier.padding(horizontal = 4.dp)) { Text("Delete") }
++            }
++            if (account != null) item(key = "ytPlaylists") {
++                SectionHeader("YouTube playlists")
++                ytError?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp)) }
++                ytPlaylists.forEach { p ->
++                    androidx.compose.material3.TextButton(
++                        onClick = {
++                            scope.launch {
++                                val videos = runCatching { c.account.playlistVideos(p.id) }.getOrDefault(emptyList())
++                                if (videos.isEmpty()) actions.toast("Couldn't load this playlist")
++                                else actions.playVideo(videos.first(), videos, p.name)
++                            }
++                        },
++                        modifier = Modifier.padding(horizontal = 4.dp),
++                    ) { Text(p.name) }
++                }
++            }
+             item(key = "history") {
+                 SectionHeader("History", action = "View all", onAction = { actions.openHistory() })
+                 val list = history.orEmpty().take(20)
