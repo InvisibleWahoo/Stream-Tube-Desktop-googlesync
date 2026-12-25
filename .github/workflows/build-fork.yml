@@ -9,6 +9,13 @@ jobs:
       - uses: actions/checkout@v7
       - name: Apply history sync patch
         run: git apply --verbose history-sync.patch
+      - name: Use the same signing key every time
+        env:
+          KEYSTORE: ${{ secrets.DEBUG_KEYSTORE }}
+        run: |
+          test -n "$KEYSTORE" || { echo "Missing DEBUG_KEYSTORE secret"; exit 1; }
+          mkdir -p ~/.android
+          echo "$KEYSTORE" | base64 -d > ~/.android/debug.keystore
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
