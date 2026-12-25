@@ -317,10 +317,10 @@ index 0000000..6974a8a
 +    }.getOrDefault(emptyList())
 +}
 diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/library/LibraryScreen.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/library/LibraryScreen.kt
-index 7136d95..057ed57 100644
+index 7136d95..3c369c6 100644
 --- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/library/LibraryScreen.kt
 +++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/library/LibraryScreen.kt
-@@ -106,10 +106,45 @@ fun LibraryScreen() {
+@@ -106,6 +106,17 @@ fun LibraryScreen() {
          }
      }
  
@@ -338,15 +338,10 @@ index 7136d95..057ed57 100644
      HideOnScrollScaffold(header = { MainTopBar() }) { padding ->
        com.streamtube.app.ui.components.RefreshBox(refreshing || syncing, refresh, padding.calculateTopPadding(), Modifier.fillMaxSize()) {
          LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = 24.dp)) {
-             item(key = "account") { AccountHeader(account) { actions.openAccount() } }
-+            if (savedQueue.isNotEmpty()) item(key = "savedQueue") {
-+                SectionHeader("Saved queue (${savedQueue.size})", action = "Resume", onAction = { actions.playVideo(savedQueue.first(), savedQueue, "Saved queue") })
-+                Text(
-+                    savedQueue.first().title, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
-+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 16.dp),
-+                )
-+                androidx.compose.material3.TextButton(onClick = { c.player.savedQueue.clear() }, modifier = Modifier.padding(horizontal = 4.dp)) { Text("Delete") }
-+            }
+@@ -145,6 +156,30 @@ fun LibraryScreen() {
+                 }
+                 Spacer(Modifier.height(8.dp))
+             }
 +            if (account != null) item(key = "ytPlaylists") {
 +                SectionHeader("YouTube playlists")
 +                ytError?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp)) }
@@ -363,6 +358,51 @@ index 7136d95..057ed57 100644
 +                    ) { Text(p.name) }
 +                }
 +            }
-             item(key = "history") {
-                 SectionHeader("History", action = "View all", onAction = { actions.openHistory() })
-                 val list = history.orEmpty().take(20)
++            if (savedQueue.isNotEmpty()) item(key = "savedQueue") {
++                SectionHeader("Saved queue (${savedQueue.size})", action = "Resume", onAction = { actions.playVideo(savedQueue.first(), savedQueue, "Saved queue") })
++                Text(
++                    savedQueue.first().title, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
++                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 16.dp),
++                )
++                androidx.compose.material3.TextButton(onClick = { c.player.savedQueue.clear() }, modifier = Modifier.padding(horizontal = 4.dp)) { Text("Delete") }
++            }
+             item(key = "playlists-header") {
+                 SectionHeader("Playlists", action = "New", onAction = { creating = true })
+             }
+diff --git a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/watch/WatchDetails.kt b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/watch/WatchDetails.kt
+index 28c3ace..c0b7888 100644
+--- a/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/watch/WatchDetails.kt
++++ b/Android/StreamTube-Android/app/src/main/java/com/streamtube/app/ui/screens/watch/WatchDetails.kt
+@@ -1,5 +1,6 @@
+ package com.streamtube.app.ui.screens.watch
+ 
++import androidx.compose.material.icons.outlined.Close
+ import com.streamtube.app.R
+ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.platform.LocalResources
+@@ -564,12 +565,19 @@ fun QueuePanel(manager: PlayerManager, state: PlayerState, onClose: () -> Unit)
+     PanelScaffold(state.queueTitle ?: "Queue", subtitle = "${state.queueIndex + 1} / ${state.queue.size}", onClose = onClose) {
+         LazyColumn(state = rememberLazyListState(initialFirstVisibleItemIndex = (state.queueIndex - 1).coerceAtLeast(0)), contentPadding = PaddingValues(vertical = 8.dp)) {
+             itemsIndexed(state.queue, key = { i, v -> "$i-${v.id}" }) { i, v ->
+-                VideoRow(
+-                    v, highlighted = i == state.queueIndex, onClick = { manager.playQueueIndex(i) },
+-                    leading = {
+-                        Text(if (i == state.queueIndex) "▶" else "${i + 1}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.width(22.dp))
+-                    },
+-                )
++                androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
++                    Box(Modifier.weight(1f)) {
++                        VideoRow(
++                            v, highlighted = i == state.queueIndex, onClick = { manager.playQueueIndex(i) },
++                            leading = {
++                                Text(if (i == state.queueIndex) "▶" else "${i + 1}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.width(22.dp))
++                            },
++                        )
++                    }
++                    if (i != state.queueIndex) androidx.compose.material3.IconButton(onClick = { manager.removeFromQueue(i) }) {
++                        androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Outlined.Close, "Remove from queue")
++                    }
++                }
+             }
+         }
+     }
